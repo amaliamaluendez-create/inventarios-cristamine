@@ -112,7 +112,7 @@ h1{font-size:14px;font-weight:500;margin-bottom:1rem;color:var(--text2)}
 </div>
 
 <div class="wrap" id="app-wrap" style="display:none">
-<h1>Inventario Cristamine S.A. <span style="font-size:10px;font-weight:400;color:var(--text2);vertical-align:middle">v4.2</span></h1>
+<h1>Inventario Cristamine S.A. <span style="font-size:10px;font-weight:400;color:var(--text2);vertical-align:middle">v4.4</span></h1>
 <div class="metrics">
   <div class="metric"><div class="metric-label">Con stock</div><div class="metric-value" id="m-items">0</div></div>
   <div class="metric"><div class="metric-label">OC pendientes</div><div class="metric-value info" id="m-oc">0</div></div>
@@ -824,11 +824,11 @@ function confirmarCargaManual(){
   const movCarga={ts:now(),tipo:'Carga manual',planta,ref:selectedCMItem,item:inventory[selectedCMItem].name,qty,operador,detalle:'Stock manual: '+qty+' u.'+(obs?' · '+obs:'')};
   historial.push(movCarga);
   if(syncEnabled&&supabase_client){
-    saveInventarioItem(selectedCMItem);
+    saveInventarioItem(selectedCMItem,planta);
     saveMovimiento(movCarga);
   } else {
     setTimeout(()=>{
-      saveInventarioItem(selectedCMItem);
+      saveInventarioItem(selectedCMItem,planta);
       saveMovimiento(movCarga);
     }, 2000);
   }
@@ -1470,6 +1470,12 @@ const SUPABASE_KEY='sb_publishable_kZNS9x5gxt59CjLbip6kaw_bSdcRWNS';
 let supabase_client=null;
 let syncEnabled=false;
 
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='visible'&&syncEnabled&&_guardadosPendientes===0&&Date.now()-_ultimaCarga>60000){
+    loadFromSupabase();
+  }
+});
+
 async function initSupabase(){
   try{
     supabase_client=window.supabase.createClient(SUPABASE_URL,SUPABASE_KEY);
@@ -1487,6 +1493,7 @@ async function initSupabase(){
 
 async function loadFromSupabase(){
   if(!syncEnabled||!supabase_client) return;
+  _ultimaCarga=Date.now();
   try{
     // Load inventory - replace local data with Supabase data
     const inv=await traerTodo('inventario');
@@ -1504,6 +1511,7 @@ async function loadFromSupabase(){
         const stock=row.stock||{};
         PLANTAS.forEach(p=>{if(stock[p]===undefined) stock[p]=0;});
         inventory[row.ref]={name:row.name,cat:row.cat,equipo:row.equipo||'',min:row.min||1,precioARS:row.precio_ars||0,precioUSD:row.precio_usd||0,stock};
+        stockBase[row.ref]=_copiaStock(stock);
         // If article not in catalog, add it
         if(!catalog.find(c=>c.ref===row.ref)){
           catalog.push({ref:row.ref,name:row.name,cat:row.cat,equipo:row.equipo||''});
@@ -1540,7 +1548,7 @@ async function loadFromSupabase(){
     // Load historial (last 200)
     const hist=await traerTodoLimitado('movimientos',q=>q.order('created_at',{ascending:false}),3000);
     if(hist&&hist.length>0){
-      historial=hist.map(h=>({ts:h.ts,tipo:h.tipo,planta:h.planta,ref:h.ref,item:h.item,qty:h.qty,operador:h.operador||'',detalle:h.detalle||''})).reverse();
+      historial=hist.map(h=>({id:h.id,ts:h.ts,tipo:h.tipo,planta:h.planta,ref:h.ref,item:h.item,qty:h.qty,operador:h.operador||'',detalle:h.detalle||''})).reverse();
     }
     updateMetrics();
     filterStock('');
@@ -1589,15 +1597,67 @@ async function traerTodo(tabla, armarQuery){
   return todo;
 }
 
-async function saveInventarioItem(ref){
-  if(!syncEnabled||!supabase_client){console.warn('saveInventarioItem: Supabase no conectado, ref='+ref);return;}
+// v4.4: antes se grababa el stock completo que este equipo tenía en memoria,
+// y un equipo con datos viejos pisaba lo que habían cargado otros (ej. salida
+// de 546 pallets que "volvía" al reabrir). Ahora se lee el stock actual de la
+// base y se le suma solo la diferencia hecha en este equipo.
+const stockBase={};          // stock de cada artículo tal como está en la base
+const _colaGuardado={};      // un guardado por artículo a la vez
+let _guardadosPendientes=0;
+let _ultimaCarga=0;
+function _copiaStock(st){const c={};PLANTAS.forEach(p=>c[p]=Number((st||{})[p])||0);return c;}
+function avisoError(msg){
+  try{
+    let b=document.getElementById('aviso-sync');
+    if(!b){b=document.createElement('div');b.id='aviso-sync';
+      b.style.cssText='position:fixed;left:8px;right:8px;bottom:8px;z-index:99999;background:#b00020;color:#fff;padding:12px 14px;border-radius:10px;font-size:14px;box-shadow:0 2px 10px rgba(0,0,0,.3)';
+      b.onclick=()=>b.remove();document.body.appendChild(b);}
+    b.textContent='⚠ '+msg+' (tocá para cerrar)';
+  }catch(e){alert(msg);}
+}
+function saveInventarioItem(ref,plantaAbsoluta){
+  _guardadosPendientes++;
+  const tarea=(_colaGuardado[ref]||Promise.resolve()).then(()=>_guardarItem(ref,plantaAbsoluta)).finally(()=>{_guardadosPendientes--;});
+  _colaGuardado[ref]=tarea.catch(()=>{});
+  return tarea;
+}
+async function _guardarItem(ref,plantaAbsoluta){
+  if(!syncEnabled||!supabase_client){avisoError('Sin conexión: el stock de '+ref+' no se guardó.');return;}
   const it=inventory[ref];
   if(!it){console.warn('saveInventarioItem: item no encontrado, ref='+ref);return;}
-  try{
-    const {error}=await supabase_client.from('inventario').upsert({ref,name:it.name,cat:it.cat,equipo:it.equipo||'',min:it.min||1,precio_ars:it.precioARS||0,precio_usd:it.precioUSD||0,stock:it.stock},{onConflict:'ref'});
-    if(error) console.error('saveInventarioItem error:',error);
-    else console.log('Guardado OK:',ref);
-  }catch(e){console.error('Error guardando inventario:',e);}
+  for(let intento=1;intento<=3;intento++){
+    try{
+      const inicio=_copiaStock(it.stock);
+      const base=stockBase[ref]?_copiaStock(stockBase[ref]):null;
+      const {data:fila,error:errLeer}=await supabase_client.from('inventario').select('stock').eq('ref',ref).maybeSingle();
+      if(errLeer) throw errLeer;
+      let nuevo;
+      if(!fila){ nuevo=inicio; }               // artículo nuevo
+      else{
+        const actual=_copiaStock(fila.stock);
+        nuevo={};
+        PLANTAS.forEach(p=>{
+          const dif=base?(inicio[p]-base[p]):0;
+          nuevo[p]=Math.max(0,actual[p]+dif);
+        });
+        if(!base) Object.assign(nuevo,actual); // sin referencia: no tocar otras plantas
+        if(plantaAbsoluta) nuevo[plantaAbsoluta]=inicio[plantaAbsoluta]; // conteo físico
+        else if(!base) PLANTAS.forEach(p=>{if(inicio[p]!==actual[p]) nuevo[p]=inicio[p];});
+      }
+      const {error}=await supabase_client.from('inventario').upsert({ref,name:it.name,cat:it.cat,equipo:it.equipo||'',min:it.min||1,precio_ars:it.precioARS||0,precio_usd:it.precioUSD||0,stock:nuevo},{onConflict:'ref'});
+      if(error) throw error;
+      // Mantener cambios hechos en pantalla mientras se guardaba
+      PLANTAS.forEach(p=>{it.stock[p]=nuevo[p]+((Number(it.stock[p])||0)-inicio[p]);});
+      stockBase[ref]=_copiaStock(nuevo);
+      console.log('Guardado OK:',ref,nuevo);
+      try{filterStock(document.getElementById('stock-search')?.value||'');updateMetrics();}catch(e){}
+      return;
+    }catch(e){
+      console.error('saveInventarioItem '+ref+' intento '+intento+':',e);
+      if(intento<3) await new Promise(r=>setTimeout(r,1500*intento));
+      else avisoError('No se pudo guardar el stock de '+(it.name||ref)+'. Error: '+((e&&(e.message||e.code))||e)+'. Sacale captura y mandala.');
+    }
+  }
 }
 
 async function saveOC(oc){
@@ -1617,10 +1677,19 @@ async function updateOCStatus(num,status){
 }
 
 async function saveMovimiento(mov){
-  if(!syncEnabled||!supabase_client) return;
-  try{
-    await supabase_client.from('movimientos').insert({ts:mov.ts,tipo:mov.tipo,planta:mov.planta,ref:mov.ref,item:mov.item,qty:mov.qty,operador:mov.operador||'',detalle:mov.detalle||''});
-  }catch(e){console.error('Error guardando movimiento:',e);}
+  if(!syncEnabled||!supabase_client){avisoError('Sin conexión: el movimiento no se guardó.');return;}
+  for(let intento=1;intento<=3;intento++){
+    try{
+      const {data,error}=await supabase_client.from('movimientos').insert({ts:mov.ts,tipo:mov.tipo,planta:mov.planta,ref:mov.ref,item:mov.item,qty:mov.qty,operador:mov.operador||'',detalle:mov.detalle||''}).select('id');
+      if(error) throw error;
+      if(data&&data[0]) mov.id=data[0].id;
+      return;
+    }catch(e){
+      console.error('Error guardando movimiento (intento '+intento+'):',e);
+      if(intento<3) await new Promise(r=>setTimeout(r,1500*intento));
+      else avisoError('No se pudo guardar el movimiento "'+mov.tipo+' '+mov.item+'". Error: '+((e&&(e.message||e.code))||e)+'. Sacale captura y mandala.');
+    }
+  }
 }
 
 async function saveEnvioPendiente(e){
@@ -1927,11 +1996,8 @@ function deshacerMovimiento(idx){
 
   // Eliminar de Supabase - buscar por campos del movimiento
   if(syncEnabled&&supabase_client){
-    supabase_client.from('movimientos')
-      .delete()
-      .eq('ts',mov.ts)
-      .eq('tipo',mov.tipo)
-      .eq('ref',mov.ref)
+    (mov.id?supabase_client.from('movimientos').delete().eq('id',mov.id)
+      :supabase_client.from('movimientos').delete().eq('ts',mov.ts).eq('tipo',mov.tipo).eq('ref',mov.ref).eq('qty',mov.qty).eq('planta',mov.planta))
       .then(({error})=>{if(error) console.error('Error borrando movimiento:',error);});
   }
 
@@ -3071,7 +3137,7 @@ function renderHistorial(){
   const desde=document.getElementById('hist-desde')?.value||'';
   const hasta=document.getElementById('hist-hasta')?.value||'';
 
-  let h=[...historial].reverse();
+  let h=historial.map((x,_i)=>Object.assign({},x,{_idx:_i})).reverse();
 
   if(filtroPlanta) h=h.filter(x=>x.planta&&x.planta.includes(filtroPlanta));
   if(filtroTipo) h=h.filter(x=>x.tipo&&x.tipo.includes(filtroTipo));
@@ -3092,7 +3158,7 @@ function renderHistorial(){
       <span class="badge ${colors[x.tipo]||'b-gray'}">${esc(x.tipo)}</span>
       <div style="display:flex;align-items:center;gap:8px">
         <span style="font-size:11px;color:var(--text2)">${x.ts}</span>
-        ${undoableTypes.includes(x.tipo)?`<button onclick="deshacerMovimiento(${historial.length-1-i})" style="font-size:10px;padding:2px 8px;border-radius:10px;border:0.5px solid var(--danger-text);background:none;color:var(--danger-text);cursor:pointer">&#8617; Deshacer</button>`:''}
+        ${undoableTypes.includes(x.tipo)?`<button onclick="deshacerMovimiento(${x._idx})" style="font-size:10px;padding:2px 8px;border-radius:10px;border:0.5px solid var(--danger-text);background:none;color:var(--danger-text);cursor:pointer">&#8617; Deshacer</button>`:''}
       </div>
     </div>
     <div style="font-size:13px;font-weight:500;margin-bottom:2px">${esc(x.item)} &times;${x.qty}</div>
